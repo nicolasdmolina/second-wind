@@ -126,14 +126,31 @@ check_provenance() {
     return
   fi
   command -v gh >/dev/null || fail 'provenance checks need the GitHub CLI (gh), signed in with gh auth login'
-  if ! gh attestation verify "$DIRECTORY/$1" --repo "$REPOSITORY" \
-      --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+  local signer="$REPOSITORY" bundle="$WORK/provenance.jsonl"
+  local options=(--deny-self-hosted-runners)
+  # These releases were signed before the rename. Look up their bundles by
+  # digest in the current repository and match the identity on the certificate.
+  case "$REPOSITORY/$TAG" in
+    nicolasdmolina/second-wind/v0.3.[0-3]|nicolasdmolina/second-wind/v0.4.[0-4])
+      signer=nicolasdmolina/codex-weekly-reset-guard
+      gh api "repos/$REPOSITORY/attestations/sha256:$(sha256_of "$DIRECTORY/$1")" \
+        --paginate --jq '.attestations[].bundle | @json' > "$bundle" || fail "could not retrieve provenance for $1"
+      [[ -s "$bundle" ]] || fail "$1 has no GitHub build provenance"
+      options+=(--bundle "$bundle" --format json --jq \
+        'any(.[]; .verificationResult.signature.certificate | .sourceRepositoryIdentifier == "1378843602" and .sourceRepositoryOwnerIdentifier == "223382489")')
+      ;;
+  esac
+  if ! gh attestation verify "$DIRECTORY/$1" --repo "$signer" \
+      --signer-workflow "$signer/.github/workflows/release.yml" \
       --source-ref "refs/tags/$TAG" --source-digest "$EXPECTED_COMMIT" \
-      --deny-self-hosted-runners > "$WORK/attestation.log" 2>&1; then
+      "${options[@]}" > "$WORK/attestation.result" 2> "$WORK/attestation.log"; then
     sed -n '1,20p' "$WORK/attestation.log" >&2
     fail "$1 has no GitHub build provenance from release.yml at $TAG, commit $EXPECTED_COMMIT"
   fi
-  pass "$1 was built by $REPOSITORY release.yml from $TAG at commit $EXPECTED_COMMIT on a GitHub-hosted runner"
+  if [[ "$signer" != "$REPOSITORY" && "$(cat "$WORK/attestation.result")" != true ]]; then
+    fail "$1 was signed by a different repository or owner"
+  fi
+  pass "$1 was built by $signer release.yml from $TAG at commit $EXPECTED_COMMIT on a GitHub-hosted runner"
 }
 
 plist_value() {

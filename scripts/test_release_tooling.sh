@@ -7,8 +7,8 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/second-wind-release-test.XXXXXX")" && pwd)"
 trap 'rm -rf "$WORK"' EXIT
 ROOT="$WORK/source checkout"
-TAG=v0.3.1
-VERSION=0.3.1
+TAG=v0.4.5
+VERSION=0.4.5
 APP="Second-Wind-$VERSION-mac.zip"
 SOURCE="Second-Wind-$VERSION-source.zip"
 VERIFY="$ROOT/scripts/verify_release.sh"
@@ -104,7 +104,14 @@ SH
 cat > "$WORK/bin/gh" <<'SH'
 #!/bin/bash
 printf '%s\n' "$*" >> "$RELEASE_TEST_LOG"
+if [[ "$1" == api && "$2" == repos/nicolasdmolina/second-wind/attestations/sha256:* ]]; then
+  [[ "${RELEASE_TEST_EMPTY_BUNDLE:-0}" == 1 ]] || echo '{"fixture":true}'
+  exit 0
+fi
 [[ "$1 $2" == 'attestation verify' && -f "$3" ]] || exit 1
+if [[ " $* " == *' --bundle '* ]]; then
+  echo "${RELEASE_TEST_ID_MATCH:-true}"
+fi
 case "$3" in *-mac.zip) [[ "${RELEASE_TEST_REJECT_APP:-0}" != 1 ]] ;; *) exit 0 ;; esac
 SH
 chmod +x "$WORK/bin/"*
@@ -136,6 +143,16 @@ repo=nicolasdmolina/second-wind
 for file in "$SOURCE" "$APP"; do
   grep -qF "$file --repo $repo --signer-workflow $repo/.github/workflows/release.yml --source-ref refs/tags/$TAG --source-digest $COMMIT --deny-self-hosted-runners" "$RELEASE_TEST_LOG"
 done
+legacy_repo=nicolasdmolina/codex-weekly-reset-guard
+legacy_release=(--tag v0.3.0 --dir "$ROOT/dist/release/v0.3.0")
+ok 'pre-rename releases use their original certificate' env RELEASE_TEST_COMMIT="$LEGACY_COMMIT" \
+  "$VERIFY" "${legacy_release[@]}"
+grep -qF "api repos/$repo/attestations/sha256:$(shasum -a 256 "$ROOT/dist/release/v0.3.0/Second-Wind-0.3.0-source.zip" | cut -d' ' -f1)" "$RELEASE_TEST_LOG"
+grep -qF -- "--repo $legacy_repo --signer-workflow $legacy_repo/.github/workflows/release.yml --source-ref refs/tags/v0.3.0 --source-digest $LEGACY_COMMIT --deny-self-hosted-runners --bundle" "$RELEASE_TEST_LOG"
+reject 'a different historic repository identity is refused' 'different repository or owner' \
+  env RELEASE_TEST_COMMIT="$LEGACY_COMMIT" RELEASE_TEST_ID_MATCH=false "$VERIFY" "${legacy_release[@]}"
+reject 'a missing historic bundle is refused' 'no GitHub build provenance' \
+  env RELEASE_TEST_COMMIT="$LEGACY_COMMIT" RELEASE_TEST_EMPTY_BUNDLE=1 "$VERIFY" "${legacy_release[@]}"
 cp "$MANIFEST" "$WORK/known-manifest"
 reject 'no website updates from a local build' 'needs --published' "$VERIFY" --tag "$TAG" --dir "$ASSETS" \
   --write-site-manifest --skip-provenance

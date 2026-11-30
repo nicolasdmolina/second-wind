@@ -65,6 +65,11 @@ and the GitHub attestation, including the signer workflow, tag, tagged commit
 and use of a GitHub-hosted runner. A site link is generated only after these
 checks succeed.
 
+GitHub signed versions 0.3.0 through 0.4.4 under the old repository name,
+`nicolasdmolina/codex-weekly-reset-guard`. For those tags the verifier retrieves
+the attestations from the current repository and checks the original workflow
+name and the permanent repository and owner IDs on the signed certificate.
+
 - The source ZIP has one versioned root, the expected app metadata, executable
   install scripts and a Git archive comment identifying the commit.
 - The Mac ZIP holds one `Second Wind.app`. Before unpacking it, the verifier

@@ -1,15 +1,15 @@
 {
   "release": {
     "repository": "nicolasdmolina/second-wind",
-    "tag": "v0.4.4",
+    "tag": "v0.4.5",
     "source": {
-      "file": "Second-Wind-0.4.4-source.zip",
-      "folder": "Second-Wind-0.4.4",
-      "sha256": "01645707c26c0c35e952c1ea59089f1e9927663fefb1b7b39bde788e0b5ba4ad"
+      "file": "Second-Wind-0.4.5-source.zip",
+      "folder": "Second-Wind-0.4.5",
+      "sha256": "d88a01e1f3565ae52185fe3d86bc3d31d2a723017a41702ebf2ba265a5c031ff"
     },
     "app": {
-      "file": "Second-Wind-0.4.4-mac.zip",
-      "sha256": "650e1c9ce45bd78f872d38618f0dc36fe9cbbffee87366f7c5e33f16b2477102",
+      "file": "Second-Wind-0.4.5-mac.zip",
+      "sha256": "65cdb54be161bd732de1ce3b27600f1defbe98ca235718acf2fc27f44311951b",
       "architectures": ["arm64", "x86_64"],
       "minimumSystemVersion": "14.0",
       "signing": "ad-hoc"

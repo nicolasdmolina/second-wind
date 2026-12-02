@@ -34,6 +34,12 @@ Runtime data lives outside the checkout at:
   allowances. It contains profile IDs, providers, windows, percentages and
   timestamps and Codex's reported access status. Account emails, saved reset identifiers and conversation text
   are excluded.
+- `logs/usage-YYYY-MM-DD.jsonl`: a local usage log, one file per day. It records
+  profile IDs, providers, which tool was asked, timings, outcomes and failure
+  reasons, percentages and reset times as read and as shown, menu bar and popover
+  views, alerts and button presses. Emails, account names, sign-in data, provider
+  output and error text are excluded. Files older than 14 days, or past 20 MB in
+  total, are deleted. Nothing is uploaded.
 - `guard.lock`: the single-instance process lock.
 - `profiles/<uuid>/`: an isolated `CODEX_HOME` maintained by Codex app-server,
   configured for file-backed authentication. Codex owns the credentials there.

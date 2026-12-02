@@ -1,5 +1,25 @@
 # Release verification
 
+## 0.4.5, December 2, 2026 (UTC)
+
+The macOS check passed on commit `eb66c805bd37ac5fc9ff4a718dd73b6c6dbe7013`.
+All 430 tests passed locally. GitHub built the Mac and source ZIPs from that
+commit. Both public downloads matched their SHA-256 checksums and the build
+attestation.
+[Mac check](https://github.com/nicolasdmolina/second-wind/actions/runs/46950135027) ·
+[Release files](https://github.com/nicolasdmolina/second-wind/releases/tag/v0.4.5) ·
+[Build run](https://github.com/nicolasdmolina/second-wind/actions/runs/46950134761).
+
+| File | SHA-256 |
+| --- | --- |
+| `Second-Wind-0.4.5-mac.zip` | `65cdb54be161bd732de1ce3b27600f1defbe98ca235718acf2fc27f44311951b` |
+| `Second-Wind-0.4.5-source.zip` | `d88a01e1f3565ae52185fe3d86bc3d31d2a723017a41702ebf2ba265a5c031ff` |
+
+The downloaded app's self-test passed on Apple silicon and under Rosetta for
+Intel. The downloaded app replaced 0.4.4 on the maintainer's Mac. Its usage log
+recorded the launch as version 0.4.5, with live Codex and Claude readings, the
+values shown and the menu bar title. It contained no emails or sign-in data.
+
 ## 0.4.4, November 28, 2026 (UTC)
 
 The macOS check passed on commit `197773f842b078b0fc6f48b9ead45285abe44272`.

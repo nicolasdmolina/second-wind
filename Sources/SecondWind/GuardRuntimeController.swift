@@ -1098,6 +1098,13 @@ actor GuardRuntimeController {
         refreshIdentity: Bool,
         generation: UInt64
     ) async throws -> Reading {
+        let readStarted = ContinuousClock.now
+        var logged = UsageLogEvent.quotaRead(
+            .codex,
+            account: AccountRef(provider: .codex, id: profile.id).token,
+            source: .codexRateLimits
+        )
+        defer { UsageLog.record(logged) }
         let response: RPCRateLimitsReadResponse
         do {
             try await verifyIdentity(
@@ -1107,15 +1114,26 @@ actor GuardRuntimeController {
             )
             response = try await session.readRateLimits()
         } catch {
+            logged.measure(since: readStarted)
             if readGenerations[profile.id, default: 0] == generation {
-                recordQuotaFailure(Self.quotaFailureReason(error), profileID: profile.id)
+                let reason = Self.quotaFailureReason(error)
+                recordQuotaFailure(reason, profileID: profile.id)
+                logged.failed(reason, error: error)
+            } else {
+                logged.discarded(error: error)
             }
             throw error
         }
+        logged.measure(since: readStarted)
         let observedAt = now()
         let evidenceIsCurrent = readGenerations[profile.id, default: 0] == generation
         guard let canonicalSnapshot = response.canonicalCodexRateLimits else {
-            if evidenceIsCurrent { recordQuotaFailure(.unreadable, profileID: profile.id) }
+            if evidenceIsCurrent {
+                recordQuotaFailure(.unreadable, profileID: profile.id)
+                logged.failed(.unreadable)
+            } else {
+                logged.discarded()
+            }
             throw GuardRuntimeError.rejectedWeeklyLimit("canonical Codex bucket missing")
         }
         let snapshot = canonicalSnapshot.domainValue(observedAt: observedAt)
@@ -1127,12 +1145,18 @@ actor GuardRuntimeController {
                     ?? QuotaAccountRecord(provider: .codex, accountID: profile.id)
                 record.recordSuccess(observation)
                 quotaRecords[profile.id] = record
+                logged.succeeded(observation)
             } else {
                 recordQuotaFailure(.unreadable, profileID: profile.id)
+                logged.failed(.unreadable)
             }
+        } else {
+            logged.discarded(displayObservation)
         }
+        let classification = classifier.classify(snapshot, now: observedAt)
+        logged.classified(classification)
         let weeklyLimit: CanonicalWeeklyLimit
-        switch classifier.classify(snapshot, now: observedAt) {
+        switch classification {
         case let .canonical(value):
             weeklyLimit = value
         case let .rejected(failure):

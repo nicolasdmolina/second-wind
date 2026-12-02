@@ -280,8 +280,9 @@ final class GuardAppModel: ObservableObject {
 
     var hasAttention: Bool { attentionCount > 0 }
 
-    func checkNow() {
+    func checkNow(byUser: Bool = true) {
         guard !isBusyChecking else { return }
+        if byUser { UsageLog.record(UsageLogEvent(.userAction, action: .checkNow)) }
         if isPreview {
             lastCheckedAt = Date()
             banner = "Preview refreshed"

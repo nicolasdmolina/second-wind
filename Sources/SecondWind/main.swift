@@ -49,6 +49,7 @@ do {
     }
 
     if command == .doctor {
+        startUsageLog(mode: .doctor)
         let doctorLock = try SingleInstanceLock(
             url: ProfileConfiguration.defaultApplicationSupportDirectory
                 .appendingPathComponent("guard.lock", isDirectory: false)
@@ -120,6 +121,7 @@ do {
         case .notNeeded:
             break
         }
+        startUsageLog(mode: .production)
     }
     let instanceLock = try runtimeConfiguration.map {
         try SingleInstanceLock(
@@ -165,6 +167,21 @@ do {
         app.run()
     }
 } catch {
+    UsageLog.record(UsageLogEvent(.appLaunchFailed, errorType: UsageLogEvent.errorType(error)))
     fputs("Second Wind failed: \(error.localizedDescription)\n", stderr)
     exit(1)
+}
+
+/// Only the installed app and `--doctor` keep a usage log.
+private func startUsageLog(mode: UsageLogEvent.Mode) {
+    UsageLog.shared = UsageLog(
+        directory: ProfileConfiguration.defaultApplicationSupportDirectory
+            .appendingPathComponent("logs", isDirectory: true)
+    )
+    UsageLog.record(UsageLogEvent(
+        .appLaunched,
+        mode: mode,
+        version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+        build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    ))
 }

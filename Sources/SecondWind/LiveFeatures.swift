@@ -26,11 +26,18 @@ func connectLiveFeatures(
         account.provider == .codex
             && model?.profiles.first { $0.id == account.id.uuidString.lowercased() }?.removalKeepsResetRecord == true
     }
-    interface.renameAccount = accounts.rename
-    interface.removeAccount = { ref in
+    interface.renameAccount = { ref, name in
+        UsageLog.record(UsageLogEvent(.userAction, provider: ref.provider, account: ref.token, action: .rename))
+        try await accounts.rename(ref, name)
+    }
+    let removeAccount: (AccountRef) async throws -> Void = { ref in
         try await accounts.remove(ref)
         alerts.forget(ref)
         await updates.flush()
+    }
+    interface.removeAccount = { ref in
+        UsageLog.record(UsageLogEvent(.userAction, provider: ref.provider, account: ref.token, action: .remove))
+        try await removeAccount(ref)
     }
     model.onDiscardUnfinishedAccount = interface.removeAccount
     interface.preflightCommand = { ref in
@@ -46,6 +53,7 @@ func connectLiveFeatures(
     model.onAccountActionFailure = { [weak interface] account, message in
         interface?.reportFailure(message, for: account)
     }
+    let shownQuota = ShownQuotaLog()
     model.onQuotaRecordsChanged = { [weak model, weak interface] provider, records in
         if interface?.providerStates[provider] != .loaded { interface?.providerDidLoad(provider) }
         let profiles = switch provider {
@@ -59,6 +67,7 @@ func connectLiveFeatures(
         }
         alerts.ingest(provider, records: records, names: names)
         updates.receive(provider, records)
+        if let model { shownQuota.update(model: model, now: Date()) }
     }
     delegate.antigravity = antigravity
     let sync = DeviceSyncCoordinator(
@@ -77,7 +86,7 @@ func connectLiveFeatures(
         sync.send(to: device, account: account, enabled: enabled, reportingTo: card)
     }
     // Another Mac's removal request runs the same path as this Mac's own Remove.
-    model.removeLocalAccount = interface.removeAccount
+    model.removeLocalAccount = removeAccount
     model.onRemoveRemoteAccount = { device, account, card in
         sync.sendRemoval(to: device, account: account, reportingTo: card)
     }

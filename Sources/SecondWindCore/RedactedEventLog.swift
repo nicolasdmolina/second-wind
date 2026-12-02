@@ -80,6 +80,14 @@ public actor RedactedEventLog {
                 records.removeFirst(records.count - maximumEntries)
             }
         }
+        if kind != .syncPass {
+            UsageLog.record(UsageLogEvent(
+                .resetActivity,
+                provider: .codex,
+                account: profileID.map { QuotaAccountRecord(provider: .codex, accountID: $0).id },
+                kind: kind
+            ))
+        }
         return record
     }
 

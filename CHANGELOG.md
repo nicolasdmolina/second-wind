@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.5
+
+- Second Wind keeps a usage log on this Mac in
+  `~/Library/Application Support/SecondWind/logs/`. It records each usage
+  reading, what the menu bar and popover showed, alerts and button presses, so
+  a wrong or out-of-date figure can be traced. It holds no emails, names,
+  sign-in data or provider output. Nothing is uploaded, and files are deleted
+  after 14 days or 20 MB.
+
 ## 0.4.4
 
 - A Codex Free account that failed its checks before 0.4.1 no longer stays

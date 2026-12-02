@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SecondWindCore
 import SwiftUI
 
 @MainActor
@@ -20,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var inspectionWindow: NSWindow?
     /// A request to open the popover that arrived before the status item existed.
     private var wantsPopover = false
+    private var loggedMenuBar: UsageLogEvent?
 
     init(
         model: GuardAppModel,
@@ -91,9 +93,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         do {
             let snapshot = try await runtime.start()
             interface.providerDidLoad(.codex)
+            UsageLog.record(UsageLogEvent(.providerStarted, provider: .codex, count: snapshot.profiles.count))
             return snapshot.profiles.count
         } catch {
             guard !Task.isCancelled else { return nil }
+            UsageLog.record(UsageLogEvent(.providerFailed, provider: .codex, errorType: UsageLogEvent.errorType(error)))
             interface.providerDidFail(.codex, reason: error.localizedDescription)
             return nil
         }
@@ -107,9 +111,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         do {
             try await claudeMonitor.start()
             interface.providerDidLoad(.claude)
-            return await claudeMonitor.snapshot().profiles.count
+            let count = await claudeMonitor.snapshot().profiles.count
+            UsageLog.record(UsageLogEvent(.providerStarted, provider: .claude, count: count))
+            return count
         } catch {
             guard !Task.isCancelled else { return nil }
+            UsageLog.record(UsageLogEvent(.providerFailed, provider: .claude, errorType: UsageLogEvent.errorType(error)))
             interface.providerDidFail(.claude, reason: error.localizedDescription)
             return nil
         }
@@ -199,6 +206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             onPopoverOpen?()
+            if UsageLog.isEnabled {
+                UsageLog.record(UsageLogEvent(.popoverOpened, accounts: ShownAccount.all(model: model, now: Date())))
+            }
         }
         popover.contentViewController?.view.window?.makeKey()
     }
@@ -213,6 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let runtime else { return .terminateNow }
         guard !isFinishingTermination else { return .terminateLater }
         isFinishingTermination = true
+        UsageLog.record(UsageLogEvent(.appTerminating))
         startupTask?.cancel()
         antigravity?.stop()
         Task {
@@ -233,7 +244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func systemDidWake() {
-        model.checkNow()
+        UsageLog.record(UsageLogEvent(.appWoke))
+        model.checkNow(byUser: false)
     }
 
     @objc private func togglePopover() {
@@ -247,6 +259,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
         let summary = PopoverSummary.make(model: model, interface: interface, now: Date())
+        let menuBar = UsageLogEvent(
+            .menubarChanged,
+            title: summary.menuBarTitle,
+            confident: summary.isConfident,
+            attention: summary.showsAttentionIcon
+        )
+        if menuBar != loggedMenuBar {
+            loggedMenuBar = menuBar
+            UsageLog.record(menuBar)
+        }
         let image = NSImage(
             systemSymbolName: summary.showsAttentionIcon ? "exclamationmark.triangle" : "wind",
             accessibilityDescription: "Second Wind"

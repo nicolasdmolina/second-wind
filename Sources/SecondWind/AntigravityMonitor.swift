@@ -56,6 +56,7 @@ final class AntigravityMonitor {
         defer { model.isAddingProfile = false }
         guard model.antigravity == nil else { return }
         model.antigravity = AntigravityProfile(quota: QuotaAccountRecord(provider: .antigravity, accountID: UUID()))
+        UsageLog.record(UsageLogEvent(.userAction, provider: .antigravity, account: model.antigravity?.ref.token, action: .add))
         model.enrollment = nil
         didEnroll()
         save()
@@ -89,6 +90,7 @@ final class AntigravityMonitor {
     }
 
     private func retry() {
+        UsageLog.record(UsageLogEvent(.userAction, provider: .antigravity, account: model.antigravity?.ref.token, action: .retry))
         guard paused else { checkNow(); return }
         paused = false
         save()
@@ -119,13 +121,21 @@ final class AntigravityMonitor {
         guard let ref = model.antigravity?.ref, !paused, refresh == nil else { return }
         model.isCheckingAntigravity = true
         refresh = Task {
+            let readStarted = ContinuousClock.now
             let result: Result<QuotaObservation, Error>
             do { result = .success(try await read()) } catch { result = .failure(error) }
-            guard !Task.isCancelled, var profile = model.antigravity, profile.ref == ref else { return }
+            var logged = UsageLogEvent.quotaRead(.antigravity, account: ref.token, source: .agyUsage)
+            logged.measure(since: readStarted)
+            defer { UsageLog.record(logged) }
+            guard !Task.isCancelled, var profile = model.antigravity, profile.ref == ref else {
+                logged.discarded()
+                return
+            }
             switch result {
             case let .success(observation):
                 profile.quota.recordSuccess(observation)
                 profile.problem = nil
+                logged.succeeded(observation)
             case let .failure(error):
                 var reason = QuotaFailureReason.unavailable
                 switch error as? AntigravityUsageError {
@@ -145,6 +155,7 @@ final class AntigravityMonitor {
                     profile.problem = "Open agy and check /usage, then try again here."
                 }
                 profile.quota.recordFailure(reason, at: Date())
+                logged.failed(reason, error: error)
             }
             model.antigravity = profile
             model.lastCheckedAt = Date()

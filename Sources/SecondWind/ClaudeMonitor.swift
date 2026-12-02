@@ -334,37 +334,55 @@ actor ClaudeMonitorController {
         }
         let generation = signInGenerations[profile.id, default: 0]
         func isCurrent() -> Bool { signInGenerations[profile.id, default: 0] == generation }
+        let readStarted = ContinuousClock.now
+        var logged = UsageLogEvent.quotaRead(
+            .claude,
+            account: AccountRef(provider: .claude, id: profile.id).token,
+            source: .claudeUsage
+        )
+        defer {
+            if logged.durationMs == nil { logged.measure(since: readStarted) }
+            UsageLog.record(logged)
+        }
         var saved = state.state(for: profile.id)
         guard !saved.monitoringStopped else {
             statuses[profile.id] = .stopped
             recordFailure(.monitoringStopped, for: profile.id)
+            logged.failed(.monitoringStopped)
             return
         }
         let directory = profile.configDirectoryURL(root: configuration.profilesRoot)
         guard FileManager.default.fileExists(atPath: directory.path) else {
             statuses[profile.id] = .notSignedIn
             recordFailure(.signInRequired, for: profile.id)
+            logged.failed(.signInRequired)
             return
         }
 
         do {
             let auth = try await cli.authStatus(configDirectory: directory)
-            guard isCurrent() else { return }
+            logged.auth = UsageLogEvent.Auth(loggedIn: auth.loggedIn)
+            guard isCurrent() else { logged.discarded(); return }
             guard auth.loggedIn else {
                 statuses[profile.id] = .notSignedIn
                 recordFailure(.signInRequired, for: profile.id)
+                logged.failed(.signInRequired)
                 return
             }
+            logged.auth?.subscription = auth.usesSubscription
             guard auth.usesSubscription else {
                 statuses[profile.id] = .notSubscription
                 recordFailure(.noPlanLimits, for: profile.id)
+                logged.failed(.noPlanLimits)
                 return
             }
             let found = auth.email.map(MonitorPersistence.normalizedEmail)
             if let expected = profile.expectedEmail {
+                logged.auth?.identityMatched = found == expected
                 guard found == expected else {
                     statuses[profile.id] = .identityMismatch(found: found)
                     recordFailure(.wrongAccount, for: profile.id)
+                    logged.failed(.wrongAccount)
                     return
                 }
             } else {
@@ -373,20 +391,25 @@ actor ClaudeMonitorController {
                 guard let found, MonitorPersistence.isValidEmail(found) else {
                     statuses[profile.id] = .failed("Claude Code did not say which account signed in.")
                     recordFailure(.unreadable, for: profile.id)
+                    logged.failed(.unreadable)
                     return
                 }
-                guard try await pinIdentity(found, for: profile.id) else {
+                let pinned = try await pinIdentity(found, for: profile.id)
+                logged.auth?.identityMatched = pinned
+                guard pinned else {
                     statuses[profile.id] = .duplicate(found: found)
                     recordFailure(.wrongAccount, for: profile.id)
+                    logged.failed(.wrongAccount)
                     return
                 }
-                guard isCurrent() else { return }
+                guard isCurrent() else { logged.discarded(); return }
             }
             saved.verifiedEmail = found
             saved.planName = auth.planName
 
             let report = try await cli.usage(configDirectory: directory, observedAt: now())
-            guard isCurrent() else { return }
+            logged.measure(since: readStarted)
+            guard isCurrent() else { logged.discarded(report.quotaObservation); return }
             saved.lastReport = report
             let finished = saved
             let alerts = try await withStateWrite { () -> [(ClaudeAlertPolicy.Alert, ClaudeProfileConfiguration)] in
@@ -408,6 +431,11 @@ actor ClaudeMonitorController {
                 statuses[profile.id] = .verified
                 return alerts.map { ($0, current) }
             }
+            if isCurrent() {
+                logged.succeeded(report.quotaObservation)
+            } else {
+                logged.discarded(report.quotaObservation)
+            }
             for (alert, current) in alerts {
                 if let window = report.quotaObservation.windows.first(where: { $0.kind.key == alert.window.scope.key }) {
                     notificationHandler(.lowQuota(AccountRef(provider: .claude, id: profile.id),
@@ -426,12 +454,14 @@ actor ClaudeMonitorController {
                 statuses[profile.id] = .stopped
                 recordFailure(.monitoringStopped, for: profile.id)
             }
+            logged.failed(.monitoringStopped, error: ClaudeUsageParseError.notLocalCommand)
         } catch {
-            guard isCurrent() else { return }
+            guard isCurrent() else { logged.discarded(error: error); return }
             statuses[profile.id] = .failed(
                 (error as? LocalizedError)?.errorDescription ?? "Could not read Claude usage."
             )
             recordFailure(Self.failureReason(error), for: profile.id)
+            logged.failed(Self.failureReason(error), error: error)
         }
     }
 

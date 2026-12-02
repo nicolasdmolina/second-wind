@@ -333,7 +333,36 @@ struct UserNotificationCenterNotifier: AlertNotifier {
             )
         }
         let request = UNNotificationRequest(identifier: delivery.id, content: content, trigger: trigger)
-        try await UNUserNotificationCenter.current().add(request)
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+        } catch {
+            var failed = Self.logged(delivery, as: .alertFailed)
+            failed.errorType = UsageLogEvent.errorType(error)
+            UsageLog.record(failed)
+            throw error
+        }
+        UsageLog.record(Self.logged(delivery, as: .alertDelivered))
+    }
+
+    /// The notice by case name and window key only: never its title, body or account name.
+    private static func logged(_ delivery: AlertDelivery, as name: UsageLogEvent.Name) -> UsageLogEvent {
+        let (notice, window): (UsageLogEvent.Notice, QuotaWindowKind?) = switch delivery.notice {
+        case let .lowQuota(window): (.lowQuota, window.kind)
+        case let .remoteLowQuota(window, _, _): (.remoteLowQuota, window.kind)
+        case let .limitRefilled(kind): (.limitRefilled, kind)
+        case .savedResetExpiring: (.savedResetExpiring, nil)
+        case .resetApplied: (.resetApplied, nil)
+        case .needsAttention: (.needsAttention, nil)
+        case .test: (.test, nil)
+        }
+        return UsageLogEvent(
+            name,
+            provider: delivery.account?.provider,
+            account: delivery.account?.token,
+            notice: notice,
+            window: window?.key,
+            scheduled: delivery.fireAt != nil
+        )
     }
 
     func cancel(_ ids: [String]) async {

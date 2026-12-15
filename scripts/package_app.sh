@@ -4,9 +4,11 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Second Wind"
 APP_PATH="$PROJECT_ROOT/dist/$APP_NAME.app"
-
-if [[ $# -ne 0 ]]; then
-    printf 'Usage: %s\n' "$0" >&2
+BUILD_FLAGS=(-c release)
+if [[ $# -eq 1 && "$1" == --universal ]]; then
+    BUILD_FLAGS+=(--arch arm64 --arch x86_64)
+elif [[ $# -ne 0 ]]; then
+    printf 'Usage: %s [--universal]\n' "$0" >&2
     exit 2
 fi
 if [[ "$(uname -s)" != Darwin ]]; then
@@ -15,8 +17,8 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 
 cd "$PROJECT_ROOT"
-swift build -c release -Xswiftc -warnings-as-errors >&2
-BIN_PATH="$(swift build -c release --show-bin-path)"
+swift build "${BUILD_FLAGS[@]}" -Xswiftc -warnings-as-errors >&2
+BIN_PATH="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 plutil -lint "$PROJECT_ROOT/Resources/Info.plist" >&2
 for QA_KEY in GuardPreviewKind GuardDiagnosticSupportDirectory; do
     if plutil -extract "$QA_KEY" raw -o - "$PROJECT_ROOT/Resources/Info.plist" >/dev/null 2>&1; then
@@ -35,10 +37,9 @@ cp "$PROJECT_ROOT/Resources/Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp "$PROJECT_ROOT/LICENSE" "$STAGED_APP/Contents/Resources/LICENSE"
 cp "$PROJECT_ROOT/Resources/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
 
-# This is a local, host-architecture build. Ad-hoc signing does not supply a
-# Developer ID identity or notarization and is not a signed public binary release.
-codesign --force --sign - --timestamp=none "$STAGED_APP" >&2
-codesign --verify --deep --strict "$STAGED_APP" >&2
+# The ad-hoc signature seals each slice and its resources. GitHub attests the distributed ZIP.
+codesign --force --options runtime --sign - --timestamp=none "$STAGED_APP" >&2
+codesign --verify --all-architectures --deep --strict "$STAGED_APP" >&2
 
 PREVIOUS_APP=""
 if [[ -e "$APP_PATH" || -L "$APP_PATH" ]]; then
@@ -53,5 +54,5 @@ if ! mv "$STAGED_APP" "$APP_PATH"; then
     fi
     exit 1
 fi
-printf 'Built an ad-hoc signed, unnotarized app for %s.\n' "$(uname -m)" >&2
+printf 'Built an ad-hoc signed, unnotarized app for %s.\n' "$(lipo -archs "$APP_PATH/Contents/MacOS/SecondWind" 2>/dev/null || uname -m)" >&2
 printf '%s\n' "$APP_PATH"

@@ -20,6 +20,8 @@ public struct RedactedEventRecord: Codable, Equatable, Identifiable, Sendable {
         case redemptionFailed
         case verificationFailed
         case authenticationRequired
+        /// One sync pass with your other Macs. Written to the sync log only.
+        case syncPass
     }
 
     public init(
@@ -77,6 +79,14 @@ public actor RedactedEventLog {
             if records.count > maximumEntries {
                 records.removeFirst(records.count - maximumEntries)
             }
+        }
+        if kind != .syncPass {
+            UsageLog.record(UsageLogEvent(
+                .resetActivity,
+                provider: .codex,
+                account: profileID.map { QuotaAccountRecord(provider: .codex, accountID: $0).id },
+                kind: kind
+            ))
         }
         return record
     }

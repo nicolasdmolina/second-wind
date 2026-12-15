@@ -53,6 +53,8 @@ enum GuardRuntimeConnectionStatus: String, Equatable, Sendable {
     case verified
     case authenticationRequired
     case identityMismatch
+    /// The first sign-in of a new profile was an account another profile already watches.
+    case alreadyWatched
     case failed
 }
 
@@ -68,6 +70,14 @@ struct GuardRuntimeProfileSnapshot: Equatable, Sendable {
     let phase: MonitorPhase
     let detail: String
     let autoResetEnabled: Bool
+    /// Display, alert and preflight evidence. Never an input to redemption.
+    let quota: QuotaAccountRecord
+    var removalKeepsResetRecord = false
+    /// The ChatGPT plan from the last verified sign-in, for display only.
+    var planName: String? = nil
+    /// The account's email once known: identity for sync and the double Auto-redeem guard, and
+    /// shown in full only where the user just signed in.
+    var expectedEmail: String? = nil
 }
 
 struct GuardRuntimeEvent: Equatable, Identifiable, Sendable {
@@ -75,6 +85,8 @@ struct GuardRuntimeEvent: Equatable, Identifiable, Sendable {
     let occurredAt: Date
     let profileID: UUID?
     let summary: String
+    /// The reset did not go through, or could not be confirmed.
+    var isProblem = false
 }
 
 struct GuardRuntimeSnapshot: Equatable, Sendable {
@@ -83,13 +95,17 @@ struct GuardRuntimeSnapshot: Equatable, Sendable {
     var isChecking: Bool
     var lastCheckedAt: Date?
     var banner: String?
+    /// The runtime clock when this snapshot was published; quota readings derive at this time.
+    var generatedAt: Date? = nil
+    var hasLoadedProfiles = true
 
     static let empty = GuardRuntimeSnapshot(
         profiles: [],
         history: [],
         isChecking: false,
         lastCheckedAt: nil,
-        banner: nil
+        banner: nil,
+        hasLoadedProfiles: false
     )
 }
 
@@ -97,6 +113,7 @@ enum GuardRuntimeError: Error, Equatable, LocalizedError, Sendable {
     case profileNotFound
     case authenticationRequired
     case identityMismatch
+    case duplicateIdentity
     case missingExpectedIdentity
     case missingResetCreditInventory
     case rejectedWeeklyLimit(String)
@@ -112,6 +129,8 @@ enum GuardRuntimeError: Error, Equatable, LocalizedError, Sendable {
             "This profile needs a fresh Codex sign-in."
         case .identityMismatch:
             "The signed-in Codex account does not match this profile."
+        case .duplicateIdentity:
+            "That Codex account is already in Second Wind."
         case .missingExpectedIdentity:
             "This profile has no expected account identity."
         case .missingResetCreditInventory:
@@ -242,10 +261,13 @@ private actor ProductionGuardAppServerSession: GuardAppServerSession {
     }
 }
 
+/// A read that began before a reconnect; its result belongs to the previous sign-in.
+private struct DiscardedRead: Error {}
+
 typealias GuardAppServerSessionFactory = @Sendable (ProfileConfiguration) throws
     -> any GuardAppServerSession
 typealias GuardRuntimeUpdateHandler = @MainActor @Sendable (GuardRuntimeSnapshot) -> Void
-typealias GuardRuntimeNotificationHandler = @MainActor @Sendable (String, String) -> Void
+typealias GuardRuntimeNotificationHandler = @Sendable (AlertPost) -> Void
 
 actor GuardRuntimeController {
     private enum Lifecycle: Sendable {
@@ -262,6 +284,16 @@ actor GuardRuntimeController {
         var inventory: ResetCreditInventory?
         var detail = "Preparing an isolated Codex session…"
         var pendingLoginID: String?
+    }
+
+    /// Codex reported a monthly limit in place of a weekly one. Only an ordinary check accepts
+    /// it; every redemption path treats it as the failure it is for the reset policy.
+    private struct PlanWithoutWeeklyLimit: Error {
+        let inventory: ResetCreditInventory?
+    }
+
+    private struct AcceptedPlanWithoutWeeklyLimit: Error {
+        let inventory: ResetCreditInventory?
     }
 
     private struct Reading: Sendable {
@@ -283,6 +315,16 @@ actor GuardRuntimeController {
     private var persistentState: GuardPersistentState?
     private var sessions: [UUID: any GuardAppServerSession] = [:]
     private var liveProfiles: [UUID: LiveProfileState] = [:]
+    /// Per-account quota evidence, stamped at the read boundary. Kept apart from the policy
+    /// reading so a missing inventory or rejected weekly window never erases a good read.
+    private var quotaRecords: [UUID: QuotaAccountRecord] = [:]
+    /// Display only: the plan each verified sign-in reported, such as "Plus".
+    private var planNames: [UUID: String] = [:]
+    /// Bumped when a reconnect starts. A read that began under an older generation is discarded,
+    /// so it can never mark the account verified or current while the new sign-in is pending.
+    private var readGenerations: [UUID: UInt64] = [:]
+    /// Accounts waiting for their reconnect's login completion. Their reads are suppressed.
+    private var awaitingLogin = Set<UUID>()
     private var pollingTasks: [UUID: Task<Void, Never>] = [:]
     private var notificationTasks: [UUID: Task<Void, Never>] = [:]
     private var checksInFlight = Set<UUID>()
@@ -301,6 +343,10 @@ actor GuardRuntimeController {
     /// Reconnect and toggle intent is assigned before any await. An older enable must never
     /// overwrite a newer pause after its identity request resumes.
     private var profileControlIntents: [UUID: UUID] = [:]
+    /// Accounts whose removal is under way. No check, sign-in, toggle or rename starts for them,
+    /// and their redemption boundary stays closed.
+    private var profilesBeingRemoved = Set<UUID>()
+    private var removalDrainTimeout: Duration = .seconds(20)
 
     init(
         configuration: GuardRuntimeConfiguration,
@@ -312,7 +358,7 @@ actor GuardRuntimeController {
         now: @escaping @Sendable () -> Date = Date.init,
         startupGate: @escaping @Sendable () async -> Void = {},
         updateHandler: @escaping GuardRuntimeUpdateHandler = { _ in },
-        notificationHandler: @escaping GuardRuntimeNotificationHandler = { _, _ in }
+        notificationHandler: @escaping GuardRuntimeNotificationHandler = { _ in }
     ) {
         self.configuration = configuration
         self.persistence = persistence ?? MonitorPersistence(
@@ -373,7 +419,10 @@ actor GuardRuntimeController {
             }
             monitoring = true
             lifecycle = .running
-            startNotificationListeners()
+            await startNotificationListeners()
+            guard lifecycle == .running, !Task.isCancelled else {
+                throw GuardRuntimeError.runtimeStopped
+            }
             startPollingLoops()
             await publish()
             guard lifecycle == .running, !Task.isCancelled else {
@@ -417,13 +466,14 @@ actor GuardRuntimeController {
     }
 
     @discardableResult
-    func addProfile(expectedEmail: String, displayName: String) async throws -> GuardRuntimeSnapshot {
+    func addProfile(expectedEmail: String?, displayName: String, id: UUID = UUID()) async throws -> GuardRuntimeSnapshot {
         guard initialized else { throw GuardRuntimeError.runtimeNotInitialized }
         guard lifecycle == .running else { throw GuardRuntimeError.runtimeStopped }
         do {
             adoptPersistentState(try await persistence.addProfile(
                 expectedEmail: expectedEmail,
                 displayName: displayName,
+                id: id,
                 now: now()
             ))
         } catch {
@@ -437,7 +487,6 @@ actor GuardRuntimeController {
             throw error
         }
         installEnrolledProfilePresentations()
-        banner = "Profile added. Connect it to verify the account, then choose whether to enable Auto-redeem."
         await publish()
         return latestSnapshot
     }
@@ -447,7 +496,7 @@ actor GuardRuntimeController {
             redemptionKillSwitches.insert(profile.id)
             liveProfiles[profile.id] = LiveProfileState(
                 connectionStatus: .authenticationRequired,
-                detail: "Connect this profile to sign in securely."
+                detail: "Sign in to start monitoring."
             )
         }
     }
@@ -462,6 +511,9 @@ actor GuardRuntimeController {
         guard let profile = persistentState?.profiles.first(where: { $0.id == profileID }) else {
             throw GuardRuntimeError.profileNotFound
         }
+        guard !profilesBeingRemoved.contains(profileID) else {
+            throw AccountLifecycleError.busy
+        }
 
         // OAuth can replace credentials inside the isolated home. Install the in-memory stop
         // synchronously, then durably pause before any login/session await. Login completion stays
@@ -469,6 +521,17 @@ actor GuardRuntimeController {
         redemptionKillSwitches.insert(profileID)
         let controlIntent = UUID()
         profileControlIntents[profileID] = controlIntent
+        readGenerations[profileID, default: 0] &+= 1
+        let generation = readGenerations[profileID, default: 0]
+        awaitingLogin.insert(profileID)
+        var loginStarted = false
+        defer {
+            // Without a started login nothing will complete it; let ordinary reads resume unless a
+            // newer reconnect owns the marker.
+            if !loginStarted, readGenerations[profileID, default: 0] == generation {
+                awaitingLogin.remove(profileID)
+            }
+        }
         do {
             adoptPersistentState(try await persistence.setProfileEnabled(
                 profileID,
@@ -491,6 +554,7 @@ actor GuardRuntimeController {
         live.inventory = nil
         live.detail = "Waiting for browser sign-in…"
         liveProfiles[profileID] = live
+        recordQuotaFailure(.signInRequired, profileID: profileID)
         await publish()
 
         guard lifecycle == .running, !Task.isCancelled else {
@@ -514,13 +578,18 @@ actor GuardRuntimeController {
         guard profileControlIntents[profileID] == controlIntent else {
             throw GuardRuntimeError.settingSuperseded
         }
-        if notificationTasks[profileID] == nil {
-            startNotificationListener(profileID: profileID, session: session)
+        await startNotificationListener(profileID: profileID, session: session)
+        guard lifecycle == .running, !Task.isCancelled else {
+            throw GuardRuntimeError.runtimeStopped
+        }
+        guard profileControlIntents[profileID] == controlIntent else {
+            throw GuardRuntimeError.settingSuperseded
         }
         let login = try await session.startChatGPTLogin(
             useHostedLoginSuccessPage: true,
             appBrand: "codex"
         )
+        loginStarted = true
         guard lifecycle == .running, !Task.isCancelled else {
             await session.shutdown()
             throw GuardRuntimeError.runtimeStopped
@@ -549,6 +618,9 @@ actor GuardRuntimeController {
         guard lifecycle != .stopping, lifecycle != .stopped else {
             throw GuardRuntimeError.runtimeStopped
         }
+        guard !profilesBeingRemoved.contains(profileID) else {
+            throw AccountLifecycleError.busy
+        }
 
         redemptionKillSwitches.insert(profileID)
         let controlIntent = UUID()
@@ -557,11 +629,18 @@ actor GuardRuntimeController {
         if enabled {
             // Opt-in is available only after this isolated session matches the enrolled identity.
             // Recheck before committing in case the account changed while the popover was open.
-            guard let profile = persistentState?.profiles.first(where: { $0.id == profileID }),
+            guard !awaitingLogin.contains(profileID),
+                  let profile = persistentState?.profiles.first(where: { $0.id == profileID }),
                   let session = sessions[profileID] else {
                 throw GuardRuntimeError.authenticationRequired
             }
-            try await verifyIdentity(profile: profile, session: session, refreshToken: true)
+            do {
+                try await verifyIdentity(profile: profile, session: session, refreshToken: true)
+            } catch {
+                // The old verified state must not outlive a failed identity check.
+                await publishIdentityFailure(error, profileID: profileID)
+                throw error
+            }
             let latest = try await persistence.snapshot()
             guard lifecycle != .stopping, lifecycle != .stopped, !Task.isCancelled else {
                 throw GuardRuntimeError.runtimeStopped
@@ -605,6 +684,131 @@ actor GuardRuntimeController {
             await checkProfile(profileID, allowConsume: configuration.operationMode == .production)
         }
         return latestSnapshot
+    }
+
+    /// Renames one Codex account. Only its display name changes.
+    @discardableResult
+    func renameProfile(profileID: UUID, displayName: String) async throws -> GuardRuntimeSnapshot {
+        guard configuration.operationMode == .production else {
+            throw AccountLifecycleError.readOnly
+        }
+        guard initialized, lifecycle == .running else { throw AccountLifecycleError.unavailable }
+        guard !profilesBeingRemoved.contains(profileID) else { throw AccountLifecycleError.busy }
+        do {
+            adoptPersistentState(try await persistence.renameProfile(
+                profileID,
+                displayName: displayName,
+                now: now()
+            ))
+        } catch {
+            // The write may have committed before its durability check failed; show what is saved.
+            if let latest = try? await persistence.snapshot() {
+                adoptPersistentState(latest)
+            }
+            await publish()
+            throw AccountLifecycleError(codexFailure: error)
+        }
+        await publish()
+        return latestSnapshot
+    }
+
+    /// Removes one Codex account, its monitor state and its app-owned Codex home.
+    ///
+    /// The redemption boundary closes before any await. A check that is already running, possibly
+    /// mid reset request, is allowed to finish and durably record its outcome first; cancelling
+    /// it could turn a clean answer into an ambiguous one. The removal is then committed in one
+    /// write that keeps any uncertain redemption for this email (see
+    /// `MonitorPersistence.removeProfile`). Only after that commit are the session, tasks and
+    /// private folder discarded, so a failed write leaves the account fully intact.
+    func removeProfile(profileID: UUID) async throws -> AccountRemovalOutcome {
+        guard configuration.operationMode == .production else {
+            throw AccountLifecycleError.readOnly
+        }
+        guard initialized, lifecycle == .running else { throw AccountLifecycleError.unavailable }
+        guard persistentState?.profiles.contains(where: { $0.id == profileID }) == true else {
+            throw AccountLifecycleError.accountNotFound
+        }
+        guard profilesBeingRemoved.insert(profileID).inserted else {
+            throw AccountLifecycleError.busy
+        }
+        defer { profilesBeingRemoved.remove(profileID) }
+
+        let hadKillSwitch = redemptionKillSwitches.contains(profileID)
+        let removalIntent = UUID()
+        redemptionKillSwitches.insert(profileID)
+        profileControlIntents[profileID] = removalIntent
+
+        guard await waitForCheckToDrain(profileID) else {
+            // Nothing durable changed. Reopen the boundary only if no other action touched it.
+            if !hadKillSwitch, profileControlIntents[profileID] == removalIntent {
+                redemptionKillSwitches.remove(profileID)
+            }
+            await publish()
+            throw AccountLifecycleError.busy
+        }
+        guard lifecycle == .running else { throw AccountLifecycleError.unavailable }
+
+        let key = GuardPersistentState.key(for: profileID)
+        let keptResetRecord: Bool
+        do {
+            let removal = try await persistence.removeProfile(profileID, now: now())
+            adoptPersistentState(removal.state)
+            keptResetRecord = removal.keptResetRecord
+        } catch {
+            if let latest = try? await persistence.snapshot() {
+                adoptPersistentState(latest)
+            }
+            guard let current = persistentState,
+                  !current.profiles.contains(where: { $0.id == profileID }) else {
+                await publish()
+                throw AccountLifecycleError(codexFailure: error)
+            }
+            // The removal reached disk even though its durability check failed. Finish cleanup.
+            keptResetRecord = current.retainedRedemptions?
+                .contains { $0.formerProfileID == key } ?? false
+        }
+
+        pollingTasks.removeValue(forKey: profileID)?.cancel()
+        notificationTasks.removeValue(forKey: profileID)?.cancel()
+        let session = sessions.removeValue(forKey: profileID)
+        liveProfiles.removeValue(forKey: profileID)
+        quotaRecords.removeValue(forKey: profileID)
+        planNames.removeValue(forKey: profileID)
+        lastLoggedFailure.removeValue(forKey: profileID)
+        checkFailureBanners.removeValue(forKey: profileID)
+        profileControlIntents.removeValue(forKey: profileID)
+        // The kill switch stays: the UUID never returns, and a stale task must stay harmless.
+        await session?.shutdown()
+
+        var outcome = AccountRemovalOutcome(keptResetRecord: keptResetRecord)
+        do {
+            let remaining = try await persistence.discardPendingProfileHomes(now: now())
+            outcome.folderCleanupPending = remaining.contains(profileID)
+        } catch {
+            outcome.folderCleanupPending = true
+        }
+        if let latest = try? await persistence.snapshot() {
+            adoptPersistentState(latest)
+            if latest.pendingHomeDiscards?.contains(key) == true {
+                outcome.folderCleanupPending = true
+            }
+        }
+        await publish()
+        return outcome
+    }
+
+    func overrideRemovalDrainTimeoutForTesting(_ timeout: Duration) {
+        removalDrainTimeout = timeout
+    }
+
+    private func waitForCheckToDrain(_ profileID: UUID) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: removalDrainTimeout)
+        while checksInFlight.contains(profileID) {
+            guard clock.now < deadline, lifecycle == .running else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return true
     }
 
     func stop() async {
@@ -706,18 +910,22 @@ actor GuardRuntimeController {
         configuration.operationMode == .production
     }
 
-    private func startNotificationListeners() {
+    private func startNotificationListeners() async {
         for (profileID, session) in sessions where notificationTasks[profileID] == nil {
-            startNotificationListener(profileID: profileID, session: session)
+            await startNotificationListener(profileID: profileID, session: session)
         }
     }
 
     private func startNotificationListener(
         profileID: UUID,
         session: any GuardAppServerSession
-    ) {
+    ) async {
+        guard notificationTasks[profileID] == nil else { return }
+        // The provider may complete sign-in as soon as login starts. Register the stream first.
+        let notifications = await session.notifications()
+        guard lifecycle == .running, sessions[profileID] != nil,
+              !profilesBeingRemoved.contains(profileID), notificationTasks[profileID] == nil else { return }
         notificationTasks[profileID] = Task { [weak self] in
-            let notifications = await session.notifications()
             for await notification in notifications {
                 guard !Task.isCancelled else { return }
                 await self?.handle(notification, profileID: profileID)
@@ -736,6 +944,7 @@ actor GuardRuntimeController {
             }
             live.pendingLoginID = nil
             liveProfiles[profileID] = live
+            awaitingLogin.remove(profileID)
             guard completion.success else {
                 setConnectionFailure(
                     profileID: profileID,
@@ -791,19 +1000,32 @@ actor GuardRuntimeController {
         recordSideEffects: Bool = true
     ) async {
         guard initialized, !checksInFlight.contains(profileID),
+              !profilesBeingRemoved.contains(profileID),
+              !awaitingLogin.contains(profileID),
               let profile = persistentState?.profiles.first(where: { $0.id == profileID }),
               let session = sessions[profileID] else {
             return
         }
         checksInFlight.insert(profileID)
+        let generation = readGenerations[profileID, default: 0]
         await publish()
 
         do {
-            let reading = try await readVerified(
-                profile: profile,
-                session: session,
-                refreshIdentity: refreshIdentity
-            )
+            let reading: Reading
+            do {
+                reading = try await readVerified(
+                    profile: profile,
+                    session: session,
+                    refreshIdentity: refreshIdentity,
+                    generation: generation
+                )
+            } catch let plan as PlanWithoutWeeklyLimit {
+                // Accepted only for this ordinary read; a policy re-read still fails.
+                throw AcceptedPlanWithoutWeeklyLimit(inventory: plan.inventory)
+            }
+            guard readGenerations[profileID, default: 0] == generation else {
+                throw DiscardedRead()
+            }
             var live = liveProfiles[profileID] ?? LiveProfileState()
             live.connectionStatus = .verified
             live.weeklyLimit = reading.weeklyLimit
@@ -823,12 +1045,39 @@ actor GuardRuntimeController {
                     profile: profile,
                     session: session,
                     reading: reading,
-                    monitorState: monitorState
+                    monitorState: monitorState,
+                    generation: generation
                 )
             }
             lastCheckedAt = now()
+        } catch let noWeekly as AcceptedPlanWithoutWeeklyLimit where readGenerations[profileID, default: 0] == generation {
+            // A plan whose monthly limit takes the place of a weekly one. The reading is current,
+            // and there is no weekly limit for Auto-redeem to act on, so the policy never runs.
+            var live = liveProfiles[profileID] ?? LiveProfileState()
+            live.connectionStatus = .verified
+            live.weeklyLimit = nil
+            live.inventory = noWeekly.inventory
+            live.detail = "Monthly usage is current."
+            liveProfiles[profileID] = live
+            // A check that failed before this plan was understood left the account needing
+            // attention, and the policy that clears it never runs here. A current reading clears
+            // it, unless a reset was in flight: that stays until the weekly path reconciles it.
+            if var state = persistentState?.monitorState(for: profileID),
+               state.attempt == nil, state.phase == .attentionRequired {
+                state.phase = state.isEnabled ? .healthy : .disabled
+                state.attentionMessage = nil
+                state.confirmation = nil
+                if let saved = try? await persistence.saveMonitorState(state, now: now()) {
+                    adoptPersistentState(saved)
+                }
+            }
+            lastLoggedFailure[profileID] = nil
+            checkFailureBanners[profileID] = nil
+            lastCheckedAt = now()
         } catch {
-            if lifecycle != .stopping, lifecycle != .stopped, !Task.isCancelled {
+            if !(error is DiscardedRead),
+               readGenerations[profileID, default: 0] == generation,
+               lifecycle != .stopping, lifecycle != .stopped, !Task.isCancelled {
                 if recordSideEffects {
                     await recordCheckFailure(error, profileID: profileID)
                 } else {
@@ -841,27 +1090,79 @@ actor GuardRuntimeController {
         await publish()
     }
 
+    /// `generation` is the originating check's reconnect generation, captured before its first
+    /// await. Quota evidence is stamped only while it is still current.
     private func readVerified(
         profile: ProfileConfiguration,
         session: any GuardAppServerSession,
-        refreshIdentity: Bool
+        refreshIdentity: Bool,
+        generation: UInt64
     ) async throws -> Reading {
-        try await verifyIdentity(
-            profile: profile,
-            session: session,
-            refreshToken: refreshIdentity
+        let readStarted = ContinuousClock.now
+        var logged = UsageLogEvent.quotaRead(
+            .codex,
+            account: AccountRef(provider: .codex, id: profile.id).token,
+            source: .codexRateLimits
         )
-        let response = try await session.readRateLimits()
+        defer { UsageLog.record(logged) }
+        let response: RPCRateLimitsReadResponse
+        do {
+            try await verifyIdentity(
+                profile: profile,
+                session: session,
+                refreshToken: refreshIdentity
+            )
+            response = try await session.readRateLimits()
+        } catch {
+            logged.measure(since: readStarted)
+            if readGenerations[profile.id, default: 0] == generation {
+                let reason = Self.quotaFailureReason(error)
+                recordQuotaFailure(reason, profileID: profile.id)
+                logged.failed(reason, error: error)
+            } else {
+                logged.discarded(error: error)
+            }
+            throw error
+        }
+        logged.measure(since: readStarted)
         let observedAt = now()
+        let evidenceIsCurrent = readGenerations[profile.id, default: 0] == generation
         guard let canonicalSnapshot = response.canonicalCodexRateLimits else {
+            if evidenceIsCurrent {
+                recordQuotaFailure(.unreadable, profileID: profile.id)
+                logged.failed(.unreadable)
+            } else {
+                logged.discarded()
+            }
             throw GuardRuntimeError.rejectedWeeklyLimit("canonical Codex bucket missing")
         }
         let snapshot = canonicalSnapshot.domainValue(observedAt: observedAt)
+        // Display evidence only. The policy below still trusts nothing but `classify`.
+        let displayObservation = response.quotaObservation(observedAt: observedAt, classifier: classifier)
+        if evidenceIsCurrent {
+            if let observation = displayObservation {
+                var record = quotaRecords[profile.id]
+                    ?? QuotaAccountRecord(provider: .codex, accountID: profile.id)
+                record.recordSuccess(observation)
+                quotaRecords[profile.id] = record
+                logged.succeeded(observation)
+            } else {
+                recordQuotaFailure(.unreadable, profileID: profile.id)
+                logged.failed(.unreadable)
+            }
+        } else {
+            logged.discarded(displayObservation)
+        }
+        let classification = classifier.classify(snapshot, now: observedAt)
+        logged.classified(classification)
         let weeklyLimit: CanonicalWeeklyLimit
-        switch classifier.classify(snapshot, now: observedAt) {
+        switch classification {
         case let .canonical(value):
             weeklyLimit = value
         case let .rejected(failure):
+            if failure == .weeklyWindowMissing, let displayObservation, displayObservation.hasNoWeeklyLimit {
+                throw PlanWithoutWeeklyLimit(inventory: response.rateLimitResetCredits?.domainValue())
+            }
             throw GuardRuntimeError.rejectedWeeklyLimit(Self.safeClassificationReason(failure))
         }
         guard let inventory = response.rateLimitResetCredits?.domainValue() else {
@@ -875,8 +1176,8 @@ actor GuardRuntimeController {
         session: any GuardAppServerSession,
         refreshToken: Bool
     ) async throws {
-        guard let expectedEmail = profile.expectedEmail,
-              !MonitorPersistence.normalizedEmail(expectedEmail).isEmpty else {
+        if let expectedEmail = profile.expectedEmail,
+           MonitorPersistence.normalizedEmail(expectedEmail).isEmpty {
             throw GuardRuntimeError.missingExpectedIdentity
         }
         let response = try await session.accountRead(refreshToken: refreshToken)
@@ -886,17 +1187,50 @@ actor GuardRuntimeController {
               let actualEmail = account.email else {
             throw GuardRuntimeError.authenticationRequired
         }
-        guard MonitorPersistence.normalizedEmail(actualEmail)
-            == MonitorPersistence.normalizedEmail(expectedEmail) else {
-            throw GuardRuntimeError.identityMismatch
+        if let expectedEmail = profile.expectedEmail {
+            guard MonitorPersistence.normalizedEmail(actualEmail)
+                == MonitorPersistence.normalizedEmail(expectedEmail) else {
+                throw GuardRuntimeError.identityMismatch
+            }
+        } else {
+            try await adoptIdentity(actualEmail, for: profile)
         }
+        planNames[profile.id] = Self.planName(account.planType)
+    }
+
+    /// The first verified sign-in of a profile added without an email becomes its identity.
+    /// Only this app's own sign-in can put an account in the profile's private Codex home, so
+    /// that account is the one the user chose. From here on every read must match it.
+    private func adoptIdentity(_ rawEmail: String, for profile: ProfileConfiguration) async throws {
+        let email = MonitorPersistence.normalizedEmail(rawEmail)
+        guard MonitorPersistence.isValidEmail(email) else { throw GuardRuntimeError.authenticationRequired }
+        let others = persistentState?.profiles.filter { $0.id != profile.id } ?? []
+        guard !others.contains(where: { MonitorPersistence.normalizedEmail($0.expectedEmail ?? "") == email }) else {
+            throw GuardRuntimeError.duplicateIdentity
+        }
+        let name: String? = profile.displayName == AccountNaming.provisionalName
+            ? AccountNaming.suggestedName(for: email, taken: others.map(\.displayName), maximumLength: 60)
+            : nil
+        do {
+            adoptPersistentState(try await persistence.pinIdentity(profile.id, email: email, displayName: name, now: now()))
+        } catch MonitorPersistenceError.duplicateExpectedIdentity {
+            throw GuardRuntimeError.duplicateIdentity
+        }
+    }
+
+    /// "plus" → "Plus". Unknown or missing plans show no badge.
+    nonisolated static func planName(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty, raw != "unknown" else { return nil }
+        return raw.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 
     private func applyPolicy(
         profile: ProfileConfiguration,
         session: any GuardAppServerSession,
         reading: Reading,
-        monitorState: MonitorState
+        monitorState: MonitorState,
+        generation: UInt64
     ) async throws {
         let evaluationTime = now()
         let evaluation = policy.evaluate(
@@ -947,7 +1281,8 @@ actor GuardRuntimeController {
                 profile: profile,
                 session: session,
                 state: persistedMonitorState,
-                attempt: attempt
+                attempt: attempt,
+                generation: generation
             )
         }
     }
@@ -956,7 +1291,8 @@ actor GuardRuntimeController {
         profile: ProfileConfiguration,
         session: any GuardAppServerSession,
         state: MonitorState,
-        attempt: RedemptionAttempt
+        attempt: RedemptionAttempt,
+        generation: UInt64
     ) async throws {
         guard isRedemptionBoundaryOpen(for: profile.id) else { return }
 
@@ -971,7 +1307,8 @@ actor GuardRuntimeController {
         let finalReading = try await readVerified(
             profile: profile,
             session: session,
-            refreshIdentity: false
+            refreshIdentity: false,
+            generation: generation
         )
         guard isRedemptionBoundaryOpen(for: profile.id) else { return }
 
@@ -1129,7 +1466,8 @@ actor GuardRuntimeController {
             let verificationReading = try await readVerified(
                 profile: profile,
                 session: session,
-                refreshIdentity: false
+                refreshIdentity: false,
+                generation: generation
             )
             try await reconcileVerification(
                 profileID: profile.id,
@@ -1213,26 +1551,22 @@ actor GuardRuntimeController {
         liveProfiles[profileID] = live
         updateLiveDetail(profileID: profileID, state: reconciled)
 
+        let target = AccountRef(provider: .codex, id: profileID)
+        let name = persistentState?.profiles.first { $0.id == profileID }?.displayName ?? "Codex account"
         if reconciled.phase == .verified {
             _ = try? await eventLog.append(
                 profileID: profileID,
                 kind: .redemptionSucceeded,
                 message: "The weekly allowance recovered and the saved reset count decreased."
             )
-            await notificationHandler(
-                "Codex weekly reset applied",
-                "The weekly allowance recovered and the saved reset was verified."
-            )
+            notificationHandler(.resetApplied(target, name: name))
         } else if reconciled.phase == .attentionRequired, !wasVerificationFailure {
             _ = try? await eventLog.append(
                 profileID: profileID,
                 kind: .verificationFailed,
                 message: "The weekly reset outcome could not be verified safely."
             )
-            await notificationHandler(
-                "Codex reset needs attention",
-                "Second Wind stopped because the weekly recovery could not be verified."
-            )
+            notificationHandler(.resetNeedsAttention(target, name: name))
         }
     }
 
@@ -1291,10 +1625,13 @@ actor GuardRuntimeController {
         switch error {
         case GuardRuntimeError.authenticationRequired:
             status = .authenticationRequired
-            detail = "Connect this profile with a fresh Codex browser sign-in."
+            detail = "Sign in again to keep monitoring."
         case GuardRuntimeError.identityMismatch:
             status = .identityMismatch
             detail = "Wrong Codex account signed in. Reconnect with the expected profile."
+        case GuardRuntimeError.duplicateIdentity:
+            status = .alreadyWatched
+            detail = "That Codex account is already in Second Wind."
         case GuardRuntimeError.missingResetCreditInventory:
             status = .failed
             detail = "Saved-reset inventory was missing, so redemption is blocked."
@@ -1339,10 +1676,13 @@ actor GuardRuntimeController {
         switch error {
         case GuardRuntimeError.authenticationRequired:
             status = .authenticationRequired
-            detail = "Connect this profile with a fresh Codex browser sign-in."
+            detail = "Sign in again to keep monitoring."
         case GuardRuntimeError.identityMismatch:
             status = .identityMismatch
             detail = "Wrong Codex account signed in. Reconnect with the expected profile."
+        case GuardRuntimeError.duplicateIdentity:
+            status = .alreadyWatched
+            detail = "That Codex account is already in Second Wind."
         case GuardRuntimeError.missingResetCreditInventory:
             status = .failed
             detail = "Saved-reset inventory was missing, so redemption is blocked."
@@ -1365,12 +1705,75 @@ actor GuardRuntimeController {
     ) {
         var live = liveProfiles[profileID] ?? LiveProfileState()
         live.connectionStatus = status
-        if status == .authenticationRequired || status == .identityMismatch {
+        if status == .authenticationRequired || status == .identityMismatch || status == .alreadyWatched {
             live.weeklyLimit = nil
             live.inventory = nil
+            recordQuotaFailure(
+                status == .authenticationRequired ? .signInRequired : .wrongAccount,
+                profileID: profileID
+            )
         }
         live.detail = detail
         liveProfiles[profileID] = live
+    }
+
+    /// Publishes a failed identity check so an earlier verified state cannot linger. The read
+    /// generation advances first, so only a check that starts after this failure can clear it.
+    private func publishIdentityFailure(_ error: any Error, profileID: UUID) async {
+        guard lifecycle != .stopping, lifecycle != .stopped, !Task.isCancelled else { return }
+        switch error {
+        case GuardRuntimeError.authenticationRequired, GuardRuntimeError.missingExpectedIdentity,
+             GuardRuntimeError.identityMismatch, GuardRuntimeError.duplicateIdentity:
+            readGenerations[profileID, default: 0] &+= 1
+        default:
+            return
+        }
+        switch error {
+        case GuardRuntimeError.authenticationRequired, GuardRuntimeError.missingExpectedIdentity:
+            setConnectionFailure(
+                profileID: profileID,
+                status: .authenticationRequired,
+                detail: "Sign in again to keep monitoring."
+            )
+        case GuardRuntimeError.identityMismatch:
+            setConnectionFailure(
+                profileID: profileID,
+                status: .identityMismatch,
+                detail: "Wrong Codex account signed in. Reconnect with the expected profile."
+            )
+        case GuardRuntimeError.duplicateIdentity:
+            setConnectionFailure(
+                profileID: profileID,
+                status: .alreadyWatched,
+                detail: "That Codex account is already in Second Wind."
+            )
+        default:
+            return
+        }
+        await publish()
+    }
+
+    /// Keeps the last good reading, now marked historical. Shutdown errors are not failures.
+    private func recordQuotaFailure(_ reason: QuotaFailureReason, profileID: UUID) {
+        guard lifecycle != .stopping, lifecycle != .stopped, !Task.isCancelled else { return }
+        var record = quotaRecords[profileID]
+            ?? QuotaAccountRecord(provider: .codex, accountID: profileID)
+        record.recordFailure(reason, at: now())
+        quotaRecords[profileID] = record
+    }
+
+    private nonisolated static func quotaFailureReason(_ error: any Error) -> QuotaFailureReason {
+        switch error {
+        case GuardRuntimeError.authenticationRequired, GuardRuntimeError.missingExpectedIdentity:
+            .signInRequired
+        case GuardRuntimeError.identityMismatch, GuardRuntimeError.duplicateIdentity:
+            .wrongAccount
+        case is GuardRuntimeError, AppServerClientError.invalidMessage,
+             AppServerClientError.unexpectedResponse:
+            .unreadable
+        default:
+            .unavailable
+        }
     }
 
     private func updateLiveDetail(profileID: UUID, state: MonitorState) {
@@ -1438,27 +1841,31 @@ actor GuardRuntimeController {
     }
 
     private func publish() async {
+        let records = persistentState == nil ? [] : (try? await eventLog.entries(limit: 12)) ?? []
         guard let state = persistentState else {
             latestSnapshot = .empty
             await updateHandler(latestSnapshot)
             return
         }
-        let records = (try? await eventLog.entries(limit: 12)) ?? []
         let snapshot = GuardRuntimeSnapshot(
             profiles: state.profiles.map { profile in
                 profileSnapshot(profile: profile, state: state)
             },
-            history: records.reversed().map { record in
+            // The popover lists only what Second Wind did with a saved reset. Connections,
+            // sign-ins and checks stay in the local event log for diagnostics.
+            history: records.reversed().filter { Self.isResetOutcome($0.kind) }.map { record in
                 GuardRuntimeEvent(
                     id: record.id,
                     occurredAt: record.timestamp,
                     profileID: record.profileID,
-                    summary: Self.summary(for: record.kind)
+                    summary: Self.summary(for: record.kind),
+                    isProblem: record.kind != .redemptionSucceeded
                 )
             },
             isChecking: !checksInFlight.isEmpty,
             lastCheckedAt: lastCheckedAt,
-            banner: state.profiles.compactMap { checkFailureBanners[$0.id] }.first ?? banner
+            banner: state.profiles.compactMap { checkFailureBanners[$0.id] }.first ?? banner,
+            generatedAt: now()
         )
         latestSnapshot = snapshot
         await updateHandler(snapshot)
@@ -1471,9 +1878,13 @@ actor GuardRuntimeController {
         let live = liveProfiles[profile.id] ?? LiveProfileState()
         let monitorState = state.monitorState(for: profile.id)
             ?? MonitorState(profileID: GuardPersistentState.key(for: profile.id), isEnabled: false)
-        let nearestExpiry = live.inventory?
-            .earliestExpiringAvailableCodexCredit(at: now())?
-            .expiresAt
+        // Display only: a date only when it is the soonest of every saved reset. A capped list or
+        // a row without its expiry gives none. The policy keeps its own credit choice.
+        let nearestExpiry: Date? = if case let .reported(saved)? = quotaRecords[profile.id]?.lastSuccess?.inventory {
+            saved.nextExpiry(after: now())
+        } else {
+            nil
+        }
         return GuardRuntimeProfileSnapshot(
             id: profile.id,
             displayName: profile.displayName,
@@ -1485,7 +1896,12 @@ actor GuardRuntimeController {
             nearestResetExpiry: nearestExpiry,
             phase: monitorState.phase,
             detail: live.detail,
-            autoResetEnabled: profile.isEnabled
+            autoResetEnabled: profile.isEnabled,
+            quota: quotaRecords[profile.id]
+                ?? QuotaAccountRecord(provider: .codex, accountID: profile.id),
+            removalKeepsResetRecord: state.removalKeepsResetRecord(for: profile.id),
+            planName: planNames[profile.id],
+            expectedEmail: profile.expectedEmail
         )
     }
 
@@ -1504,6 +1920,7 @@ actor GuardRuntimeController {
         if !keepSnapshot {
             persistentState = nil
             liveProfiles.removeAll()
+            quotaRecords.removeAll()
             checkFailureBanners.removeAll()
             latestSnapshot = .empty
         }
@@ -1523,6 +1940,14 @@ actor GuardRuntimeController {
         }
     }
 
+    nonisolated static func isResetOutcome(_ kind: RedactedEventRecord.Kind) -> Bool {
+        switch kind {
+        case .redemptionSucceeded, .redemptionFailed, .verificationFailed: true
+        case .profileConnected, .profileDisconnected, .checkSucceeded, .checkFailed, .thresholdConfirmed,
+             .redemptionStarted, .redemptionDeferred, .authenticationRequired, .syncPass: false
+        }
+    }
+
     private nonisolated static func summary(for kind: RedactedEventRecord.Kind) -> String {
         switch kind {
         case .profileConnected: "Connected an isolated Codex profile"
@@ -1536,6 +1961,7 @@ actor GuardRuntimeController {
         case .redemptionFailed: "Blocked saved weekly reset safely"
         case .verificationFailed: "Weekly reset verification needs attention"
         case .authenticationRequired: "Fresh Codex sign-in required"
+        case .syncPass: "Synced with your other Macs"
         }
     }
 
@@ -1553,8 +1979,11 @@ actor GuardRuntimeController {
 extension GuardAppModel {
     func apply(_ snapshot: GuardRuntimeSnapshot) {
         let names = Dictionary(uniqueKeysWithValues: snapshot.profiles.map { ($0.id, $0.displayName) })
+        let readingTime = snapshot.generatedAt ?? referenceDate ?? Date()
         profiles = snapshot.profiles.map { profile in
-            GuardProfilePresentation(
+            let reading = profile.quota.reading(at: readingTime)
+            let quotaWarning = Self.monitorWarning(for: profile, reading: reading)
+            return GuardProfilePresentation(
                 id: profile.id.uuidString.lowercased(),
                 displayName: profile.displayName,
                 accountHint: profile.accountHint,
@@ -1562,10 +1991,21 @@ extension GuardAppModel {
                 naturalResetAt: profile.naturalResetAt,
                 availableResetCount: profile.availableResetCount,
                 nearestResetExpiry: profile.nearestResetExpiry,
-                status: Self.presentationStatus(for: profile),
-                detail: profile.detail,
+                status: quotaWarning == nil ? Self.presentationStatus(for: profile) : .nearLimit,
+                detail: quotaWarning.map {
+                    Self.quotaDetail(
+                        for: $0,
+                        inventory: reading.inventory,
+                        autoResetEnabled: profile.autoResetEnabled
+                    )
+                } ?? profile.detail,
                 autoResetEnabled: profile.autoResetEnabled,
-                identityVerified: profile.connectionStatus == .verified
+                identityVerified: profile.connectionStatus == .verified,
+                quota: profile.quota,
+                removalKeepsResetRecord: profile.removalKeepsResetRecord,
+                signIn: Self.signInState(for: profile),
+                planName: profile.planName,
+                email: profile.expectedEmail
             )
         }
         history = snapshot.history.map { event in
@@ -1573,13 +2013,68 @@ extension GuardAppModel {
                 id: event.id,
                 occurredAt: event.occurredAt,
                 profileName: event.profileID.flatMap { names[$0] } ?? "Second Wind",
-                summary: event.summary
+                summary: event.summary,
+                isProblem: event.isProblem
             )
         }
         isChecking = snapshot.isChecking
         lastCheckedAt = snapshot.lastCheckedAt
         banner = snapshot.banner
-        isReady = true
+        isReady = snapshot.hasLoadedProfiles
+        if snapshot.hasLoadedProfiles {
+            onQuotaRecordsChanged?(.codex, snapshot.profiles.map(\.quota))
+        }
+    }
+
+    private static func signInState(for profile: GuardRuntimeProfileSnapshot) -> SignInState {
+        switch profile.connectionStatus {
+        case .connecting: .waiting
+        case .verified: .connected
+        case .authenticationRequired: .signedOut
+        case .identityMismatch: .wrongAccount(found: nil)
+        case .alreadyWatched: .alreadyAdded(found: profile.expectedEmail)
+        case .failed: .failed(profile.detail)
+        }
+    }
+
+    /// A current low window outranks a quiet automation phase. Monitoring warns whether or not
+    /// Auto-redeem is on; redemption phases keep their own status because they are the fix.
+    private static func monitorWarning(
+        for profile: GuardRuntimeProfileSnapshot,
+        reading: QuotaAccountReading
+    ) -> QuotaWindowReading? {
+        guard profile.connectionStatus == .verified,
+              profile.phase == .disabled || profile.phase == .healthy,
+              let warning = reading.warning, warning.isCurrent
+        else {
+            return nil
+        }
+        return warning
+    }
+
+    static func quotaDetail(
+        for warning: QuotaWindowReading,
+        inventory: ResetInventoryReading,
+        autoResetEnabled: Bool
+    ) -> String {
+        let usedUp = warning.level == .exhausted
+        switch warning.window.kind {
+        case .session:
+            return usedUp
+                ? "5-hour limit is used up. It renews on its own."
+                : "5-hour limit is running low."
+        case .monthly:
+            // Auto-redeem acts only on the weekly limit, so it is not offered here.
+            return usedUp ? "Monthly limit is used up." : "Monthly limit is running low."
+        case .group:
+            return usedUp ? "Model group limit is used up." : "Model group limit is running low."
+        case .weekly, .modelWeekly:
+            let state = usedUp ? "Weekly limit is used up." : "Weekly limit is running low."
+            if !autoResetEnabled, case let .known(saved, _) = inventory, saved.availableCount > 0 {
+                return state + " Turn on Auto-redeem to use a saved reset."
+            }
+            return state
+        }
     }
 
     private static func presentationStatus(
@@ -1588,7 +2083,7 @@ extension GuardAppModel {
         switch profile.connectionStatus {
         case .connecting, .authenticationRequired:
             return .disconnected
-        case .identityMismatch, .failed:
+        case .identityMismatch, .alreadyWatched, .failed:
             return .attention
         case .verified:
             break
@@ -1607,51 +2102,82 @@ extension GuardAppModel {
 @MainActor
 func makeGuardRuntimeController(
     model: GuardAppModel,
-    configuration: GuardRuntimeConfiguration
+    configuration: GuardRuntimeConfiguration,
+    alerts: AlertRouter
 ) -> GuardRuntimeController {
     let controller = GuardRuntimeController(
         configuration: configuration,
         updateHandler: { [weak model] snapshot in
             model?.apply(snapshot)
         },
-        notificationHandler: { title, body in
-            guard configuration.operationMode == .production else { return }
-            GuardNotifications.send(title: title, body: body)
-        }
+        notificationHandler: { alerts.post($0) }
     )
     model.onCheckNow = { [weak controller] in
         Task { _ = await controller?.checkNow() }
     }
-    model.onAddProfile = { [weak controller, weak model] email, displayName in
-        Task { @MainActor in
-            defer { model?.isAddingProfile = false }
-            do {
-                guard let controller else { throw GuardRuntimeError.runtimeStopped }
-                _ = try await controller.addProfile(expectedEmail: email, displayName: displayName)
-                model?.profileEmail = ""
-                model?.profileDisplayName = ""
-                model?.isShowingAddProfile = false
-                model?.enrollmentError = nil
-            } catch {
-                model?.isShowingAddProfile = true
-                model?.enrollmentError = error is MonitorPersistenceError
-                    ? error.localizedDescription
-                    : "Could not confirm the profile was saved. Check the profile list before trying again."
+    connectCodexSignIn(model: model, controller: controller) { NSWorkspace.shared.open($0) }
+    // The one path that changes Auto-redeem, for the switch and for commands from another Mac.
+    let changeAutoReset: @MainActor (String, Bool) async -> Bool = { [weak controller, weak model] rawID, enabled in
+        guard configuration.operationMode == .production else { return false }
+        guard let profileID = UUID(uuidString: rawID) else { return false }
+        do {
+            guard let controller else { throw GuardRuntimeError.runtimeStopped }
+            _ = try await controller.setEnabled(profileID: profileID, enabled: enabled)
+            if enabled { _ = await alerts.requestPermission() }
+            return true
+        } catch {
+            if let snapshot = await controller?.snapshot() {
+                model?.apply(snapshot)
             }
+            model?.reportActionFailure(
+                "Could not confirm the automatic reset setting. Redemption remains safely blocked.",
+                for: AccountRef(provider: .codex, id: profileID)
+            )
+            return false
         }
     }
-    model.onToggleAutoReset = { [weak controller, weak model] rawID, enabled in
-        guard configuration.operationMode == .production else { return }
-        guard let profileID = UUID(uuidString: rawID) else { return }
+    model.onToggleAutoReset = { rawID, enabled in
+        Task { @MainActor in _ = await changeAutoReset(rawID, enabled) }
+    }
+    model.applyAutoReset = changeAutoReset
+    return controller
+}
+
+/// Adding and reconnecting a Codex account. Adding is one step from the user's side: save the
+/// account, then open its isolated browser sign-in. `openURL` is the browser in the app.
+@MainActor
+func connectCodexSignIn(
+    model: GuardAppModel,
+    controller: GuardRuntimeController,
+    openURL: @escaping @MainActor (URL) -> Void
+) {
+    model.onAddProfile = { [weak controller, weak model] in
         Task { @MainActor in
+            defer { model?.isAddingProfile = false }
+            let ref = AccountRef(provider: .codex, id: UUID())
             do {
-                _ = try await controller?.setEnabled(profileID: profileID, enabled: enabled)
-                if enabled { GuardNotifications.requestAuthorization() }
+                guard let controller else { throw GuardRuntimeError.runtimeStopped }
+                // No email yet: the first sign-in supplies the account's identity and name.
+                _ = try await controller.addProfile(
+                    expectedEmail: nil,
+                    displayName: AccountNaming.provisionalName,
+                    id: ref.id
+                )
             } catch {
-                if let snapshot = await controller?.snapshot() {
-                    model?.apply(snapshot)
+                model?.enrollmentCouldNotStart(
+                    .codex,
+                    message: "Could not save the new account. Check the account list before trying again."
+                )
+                return
+            }
+            do {
+                guard let url = try await controller?.beginConnection(profileID: ref.id) else {
+                    throw GuardRuntimeError.runtimeStopped
                 }
-                model?.banner = "Could not confirm the automatic reset setting. Redemption remains safely blocked."
+                model?.enrollmentDidStartSignIn(ref, url: url, awaitingStart: false)
+                openURL(url)
+            } catch {
+                model?.enrollmentDidFailToStart(ref, message: "Could not open the Codex sign-in page.")
             }
         }
     }
@@ -1662,11 +2188,29 @@ func makeGuardRuntimeController(
                 guard let url = try await controller?.beginConnection(profileID: profileID) else {
                     return
                 }
-                NSWorkspace.shared.open(url)
+                let ref = AccountRef(provider: .codex, id: profileID)
+                if model?.enrollment?.step == .signIn(ref) {
+                    model?.enrollmentDidStartSignIn(ref, url: url, awaitingStart: false)
+                    // The browser answered with an account already listed: hand the fresh link
+                    // to a private window instead of the same browser session.
+                    if model?.enrollment?.usesPrivateWindow == true {
+                        model?.copyPrivateWindowLink(url)
+                        return
+                    }
+                }
+                openURL(url)
             } catch {
-                model?.banner = "Could not start the isolated Codex sign-in."
+                let ref = AccountRef(provider: .codex, id: profileID)
+                if model?.enrollment?.step == .signIn(ref) {
+                    model?.enrollmentDidFailToStart(ref, message: "Could not open the Codex sign-in page.")
+                    return
+                }
+                model?.pendingReconnects[ref] = nil
+                model?.reportActionFailure(
+                    "Could not start the isolated Codex sign-in.",
+                    for: AccountRef(provider: .codex, id: profileID)
+                )
             }
         }
     }
-    return controller
 }

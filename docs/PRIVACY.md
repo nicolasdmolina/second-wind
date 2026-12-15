@@ -1,14 +1,18 @@
 # Privacy and runtime data
 
 Second Wind has no analytics, advertising SDK, crash uploader or project backend.
-It talks to Codex and Claude only through their official local tools:
+It reads usage through each provider's official local tool.
 
 - One official Codex app-server process per Codex account. It communicates with
   OpenAI for sign-in, account information, usage and an eligible reset request.
 - The official `claude` executable for each Claude account. It communicates with
   Anthropic for sign-in, account status and plan usage.
+- The official `agy` executable runs its built-in `/usage` command with the local
+  Google sign-in. Second Wind accepts quota data only when the CLI reports the
+  usage command, zero turns and zero tokens. It stores the monitor's ID, name and
+  pause setting in app preferences. The Antigravity monitor stays on this Mac.
 
-OpenAI's and Anthropic's own service policies apply to those calls.
+Each provider's service policies apply to those calls.
 
 ## Local storage
 
@@ -22,8 +26,20 @@ Runtime data lives outside the checkout at:
   readings and any durable pending redemption, which can include a credit
   identifier and idempotency key.
 - `events.json`: a bounded history of redacted Codex events.
+- `alerts.json`: notification preferences, account IDs and the window or
+  expiry dates used to avoid sending the same alert twice.
 - `claude-state.json`: Claude account emails, names, profile UUIDs, plan name,
   the latest usage reading and which low-limit alerts were already sent.
+- `quota-snapshot.json`: the preflight command's local view of each account's
+  allowances. It contains profile IDs, providers, windows, percentages and
+  timestamps and Codex's reported access status. Account emails, saved reset identifiers and conversation text
+  are excluded.
+- `logs/usage-YYYY-MM-DD.jsonl`: a local usage log, one file per day. It records
+  profile IDs, providers, which tool was asked, timings, outcomes and failure
+  reasons, percentages and reset times as read and as shown, menu bar and popover
+  views, alerts and button presses. Emails, account names, sign-in data, provider
+  output and error text are excluded. Files older than 14 days, or past 20 MB in
+  total, are deleted. Nothing is uploaded.
 - `guard.lock`: the single-instance process lock.
 - `profiles/<uuid>/`: an isolated `CODEX_HOME` maintained by Codex app-server,
   configured for file-backed authentication. Codex owns the credentials there.
@@ -52,6 +68,15 @@ Automatic Codex redemption starts off for each new account, and reconnecting
 pauses it until you turn it back on. Launch at login is opt-in. macOS controls
 notification permission. Quitting stops all monitoring processes; it does not
 revoke account access or delete local data.
+
+You can rename or remove an individual account from the menu. With sync on, you
+can also ask another Mac to remove an account only it has; that Mac runs its own
+Remove. When a Codex
+reset is still being verified, Second Wind preserves the information it needs
+to reconcile that request if you enroll the same email again. Removing a
+Codex account deletes its local sign-in. Removing a Claude account asks Claude
+Code to sign out of that account's private folder. If Claude Code cannot
+confirm sign-out, Second Wind tells you that a Keychain entry may remain.
 
 To stop using the app, turn off launch at login, quit it and move the app to
 Trash. You can then trash its application-support directory to discard all

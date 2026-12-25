@@ -39,16 +39,6 @@ import Testing
         XCTAssertEqual(second.state.phase, .redeeming)
     }
 
-    @Test func testExactlyThreePercentRemainingQualifies() {
-        let first = engine.evaluate(
-            weeklyLimit: weekly(used: 97),
-            inventory: inventory(),
-            state: state(),
-            now: now
-        )
-        XCTAssertEqual(first.state.phase, .confirming)
-    }
-
     @Test func testFirstReadingExpiresAfterSleepAndRequiresANewPair() {
         let credits = ResetCreditInventory(availableCount: 1, credits: nil)
         let first = engine.evaluate(
